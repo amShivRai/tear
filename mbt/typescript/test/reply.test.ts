@@ -3,6 +3,21 @@ import { normalizeReplyPart, reply, response, responsePart, streamHead } from ".
 
 const text = (p: { kind: string; text?: string }) => p.text ?? "";
 
+describe("reply: JSON serialization", () => {
+  test("rejects values that produce no JSON text", () => {
+    const message = "reply value cannot be serialized to JSON";
+    expect(() => reply.json(200, undefined)).toThrow(message);
+    expect(() => reply.sseJson(undefined)).toThrow(message);
+    expect(() => reply.ndjson(undefined)).toThrow(message);
+    expect(() => responsePart({ status: 200, json: { toJSON: () => undefined } })).toThrow(message);
+  });
+
+  test("keeps JSON null and the usual omission of undefined object fields", () => {
+    expect(text(reply.json(200, null)).split("\r\n\r\n")[1]).toBe("null");
+    expect(reply.ndjson({ missing: undefined })).toEqual(reply.ndjson({}));
+  });
+});
+
 describe("reply: NDJSON and spawn-service helpers", () => {
   test("ndjsonHead starts a chunked x-ndjson stream; ndjson sends one line", () => {
     expect(reply.ndjsonHead()).toEqual({
