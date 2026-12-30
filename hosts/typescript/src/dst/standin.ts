@@ -167,13 +167,29 @@ function replayableRequest(req: http.IncomingMessage, rawBody: Uint8Array): http
   });
 }
 
-function sendReply(res: http.ServerResponse, reply: StandinReply): void {
-  res.sendDate = false;
+interface PreparedReply {
+  status: number;
+  headers: Record<string, string | string[]>;
+  payload: string | Uint8Array;
+}
+
+// writeHead can store some headers before throwing, even while headersSent is false.
+function prepareReply(reply: StandinReply): PreparedReply {
   const status = reply.status ?? 200;
+  if (!Number.isInteger(status) || status < 100 || status > 999) {
+    throw new RangeError(`Invalid status code: ${status}`);
+  }
   const outHeaders: Record<string, string | string[]> = {};
   if (reply.headers !== undefined) {
     for (const [k, v] of Object.entries(reply.headers)) {
-      outHeaders[k] = typeof v === "string" ? v : [...v];
+      http.validateHeaderName(k);
+      const value = typeof v === "string" ? v : [...v];
+      if (typeof value === "string") {
+        http.validateHeaderValue(k, value);
+      } else {
+        for (const item of value) http.validateHeaderValue(k, item);
+      }
+      outHeaders[k] = value;
     }
   }
   let payload: string | Uint8Array;
@@ -195,8 +211,26 @@ function sendReply(res: http.ServerResponse, reply: StandinReply): void {
   if (!hasHeaderIgnoreCase(outHeaders, "date")) {
     outHeaders["date"] = virtualHttpDate();
   }
-  res.writeHead(status, outHeaders);
-  res.end(payload);
+  return { status, headers: outHeaders, payload };
+}
+
+function replyErrorMessage(err: unknown): string {
+  try {
+    return err instanceof Error ? err.message : String(err);
+  } catch {
+    return "failed to send reply";
+  }
+}
+
+function writeReply(res: http.ServerResponse, reply: PreparedReply): void {
+  try {
+    res.sendDate = false;
+    res.writeHead(reply.status, reply.headers);
+    res.end(reply.payload);
+  } catch (err) {
+    abortResponse(res);
+    throw err;
+  }
 }
 
 function sendScriptError(res: http.ServerResponse, message: string): void {
@@ -325,14 +359,15 @@ export async function createStandin(
             sendScriptError(res, msg);
             return;
           }
+          let prepared: PreparedReply | undefined;
           try {
-            sendReply(res, expected);
+            prepared = prepareReply(expected);
+            writeReply(res, prepared);
           } catch (err) {
-            const reason = err instanceof Error ? err.message : "failed to send reply";
+            const reason = replyErrorMessage(err);
             const msg = `standin "${name}": exchange #${claimedSlot + 1}: ${reason}`;
             scriptErrors.push(msg);
-            if (res.headersSent) abortResponse(res);
-            else sendScriptError(res, msg);
+            if (prepared === undefined) sendScriptError(res, msg);
           }
           return;
         }
@@ -354,14 +389,15 @@ export async function createStandin(
               throw new Error(`standin "${name}": request ${method} ${reqPath} already settled`);
             }
             settled = true;
+            let prepared: PreparedReply;
             try {
-              sendReply(res, response);
+              prepared = prepareReply(response);
             } catch (err) {
-              // A failed serialization leaves the caller free to retry or abort.
-              if (!res.headersSent) settled = false;
+              settled = false;
               throw err;
             }
             unsettledResponses.delete(res);
+            writeReply(res, prepared);
           },
           abort() {
             if (closed) {
