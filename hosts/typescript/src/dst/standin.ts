@@ -177,8 +177,10 @@ function sendReply(res: http.ServerResponse, reply: StandinReply): void {
     }
   }
   let payload: string | Uint8Array;
-  if (reply.json !== undefined) {
-    payload = JSON.stringify(reply.json);
+  const json = reply.json;
+  if (json !== undefined) {
+    payload = JSON.stringify(json);
+    if (payload === undefined) throw new TypeError("reply value cannot be serialized to JSON");
     if (!hasHeaderIgnoreCase(outHeaders, "content-type")) {
       outHeaders["content-type"] = "application/json; charset=utf-8";
     }
@@ -323,7 +325,15 @@ export async function createStandin(
             sendScriptError(res, msg);
             return;
           }
-          sendReply(res, expected);
+          try {
+            sendReply(res, expected);
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : "failed to send reply";
+            const msg = `standin "${name}": exchange #${claimedSlot + 1}: ${reason}`;
+            scriptErrors.push(msg);
+            if (res.headersSent) abortResponse(res);
+            else sendScriptError(res, msg);
+          }
           return;
         }
 
@@ -344,8 +354,14 @@ export async function createStandin(
               throw new Error(`standin "${name}": request ${method} ${reqPath} already settled`);
             }
             settled = true;
+            try {
+              sendReply(res, response);
+            } catch (err) {
+              // A failed serialization leaves the caller free to retry or abort.
+              if (!res.headersSent) settled = false;
+              throw err;
+            }
             unsettledResponses.delete(res);
-            sendReply(res, response);
           },
           abort() {
             if (closed) {
